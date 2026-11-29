@@ -5,12 +5,25 @@ services:
       target: app
     restart: unless-stopped
     env_file: .env
+    environment:
+      # Log aplikasi Laravel ke stderr agar ikut terkirim ke CloudWatch
+      LOG_CHANNEL: stderr
     healthcheck:
       test: ["CMD-SHELL", "php -r 'exit(@fsockopen(\"127.0.0.1\",9000)?0:1);'"]
       interval: 15s
       timeout: 5s
       retries: 5
       start_period: 40s
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ap-southeast-2
+        awslogs-group: aimeos/app
+        awslogs-create-group: "true"
+        tag: "{{.Name}}"
+        # Jika CloudWatch tidak terjangkau, aplikasi tidak ikut tersendat
+        mode: non-blocking
+        max-buffer-size: 4m
 
   web:
     build:
@@ -22,3 +35,12 @@ services:
         condition: service_healthy
     ports:
       - "80:80"
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ap-southeast-2
+        awslogs-group: aimeos/web
+        awslogs-create-group: "true"
+        tag: "{{.Name}}"
+        mode: non-blocking
+        max-buffer-size: 4m
