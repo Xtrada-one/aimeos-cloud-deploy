@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "d25501afc45893d85e7558d68b7f1054",
+    "content-hash": "e98f8ba7011edabc99bf5844cec71122",
     "packages": [
         {
             "name": "aimeos/ai-admin-graphql",
@@ -10966,5 +10966,8 @@
         "composer-runtime-api": "^2.2"
     },
     "platform-dev": {},
+    "platform-overrides": {
+        "php": "8.3.0"
+    },
     "plugin-api-version": "2.11.0"
 }
