@@ -12,6 +12,9 @@ concurrency:
   group: deploy-production
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 env:
   AWS_REGION: ap-southeast-2
 
@@ -20,7 +23,7 @@ jobs:
     name: Lint dan cek build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: shivammathur/setup-php@v2
         with:
@@ -29,13 +32,17 @@ jobs:
           extensions: intl, gd, zip, pdo_mysql, bcmath, exif
 
       - name: Validasi composer.json
-        run: composer validate --no-check-publish --no-check-lock
+        run: composer validate --no-check-publish
 
       - name: Install dependensi
         run: composer install --no-interaction --no-progress --prefer-dist --no-scripts
 
       - name: Cek sintaks PHP
         run: find app routes config database -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null
+
+      # BARU: tahap test (unit test ringan, tidak butuh database)
+      - name: Jalankan unit test
+        run: vendor/bin/phpunit --testsuite Unit
 
       - name: Cek build image Docker
         run: docker build --target app -t aimeos-app:ci .
@@ -48,10 +55,16 @@ jobs:
     steps:
       - name: Ambil IP runner
         id: ip
-        run: echo "addr=$(curl -s https://checkip.amazonaws.com)" >> "$GITHUB_OUTPUT"
+        run: |
+          ADDR=$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')
+          if ! echo "$ADDR" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+            echo "::error::Gagal mendapatkan IP runner (hasil: '$ADDR')"
+            exit 1
+          fi
+          echo "addr=$ADDR" >> "$GITHUB_OUTPUT"
 
       - name: Konfigurasi kredensial AWS
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v5
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -59,10 +72,17 @@ jobs:
 
       - name: Buka port 22 untuk IP runner saja
         run: |
-          aws ec2 authorize-security-group-ingress \
-            --group-id "${{ secrets.EC2_SG_ID }}" \
-            --protocol tcp --port 22 \
-            --cidr "${{ steps.ip.outputs.addr }}/32"
+          if ! OUT=$(aws ec2 authorize-security-group-ingress \
+              --group-id "${{ secrets.EC2_SG_ID }}" \
+              --protocol tcp --port 22 \
+              --cidr "${{ steps.ip.outputs.addr }}/32" 2>&1); then
+            if echo "$OUT" | grep -q "InvalidPermission.Duplicate"; then
+              echo "::warning::Aturan port 22 untuk IP ini sudah ada (sisa run sebelumnya), lanjut."
+            else
+              echo "$OUT"
+              exit 1
+            fi
+          fi
 
       - name: Siapkan kunci SSH
         env:
@@ -72,6 +92,7 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
 
+      # Tidak diubah dari versi asli
       - name: Deploy
         env:
           HOST: ${{ secrets.EC2_HOST }}
@@ -118,11 +139,30 @@ jobs:
           fi
           REMOTE
 
+      # BARU: smoke test dari luar (lewat internet, bukan dari dalam server)
+      - name: Smoke test dari luar
+        env:
+          HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          curl --fail -L -sS --max-time 30 \
+               --retry 5 --retry-delay 5 --retry-connrefused \
+               -o /dev/null -w "HTTP %{http_code}\n" \
+               "http://$HOST/"
+          {
+            echo "### Deploy sukses"
+            echo "- Commit: \`${GITHUB_SHA::7}\`"
+            echo "- Aplikasi: http://$HOST/"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Tutup port 22 untuk IP runner
         if: always()
         run: |
-          aws ec2 revoke-security-group-ingress \
-            --group-id "${{ secrets.EC2_SG_ID }}" \
-            --protocol tcp --port 22 \
-            --cidr "${{ steps.ip.outputs.addr }}/32" || true
           rm -f ~/.ssh/deploy_key
+          ADDR="${{ steps.ip.outputs.addr }}"
+          if [ -n "$ADDR" ]; then
+            aws ec2 revoke-security-group-ingress \
+              --group-id "${{ secrets.EC2_SG_ID }}" \
+              --protocol tcp --port 22 \
+              --cidr "$ADDR/32" \
+            || echo "::warning::Gagal mencabut aturan port 22 untuk $ADDR/32. Cek security group secara manual."
+          fi
