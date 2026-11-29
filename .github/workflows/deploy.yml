@@ -1,8 +1,11 @@
-name: Deploy ke EC2
+
+name: CI/CD Deploy ke EC2
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
 
 concurrency:
@@ -10,75 +13,116 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  APP_HOST: "54.206.6.69"
+  AWS_REGION: ap-southeast-2
 
 jobs:
-  deploy:
+  test:
+    name: Lint dan cek build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
     steps:
-      - name: Siapkan SSH
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          tools: composer:v2
+          extensions: intl, gd, zip, pdo_mysql, bcmath, exif
+
+      - name: Validasi composer.json
+        run: composer validate --no-check-publish
+
+      - name: Install dependensi
+        run: composer install --no-interaction --no-progress --prefer-dist --no-scripts
+
+      - name: Cek sintaks PHP
+        run: find app routes config database -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null
+
+      - name: Cek build image Docker
+        run: docker build --target app -t aimeos-app:ci .
+
+  deploy:
+    name: Deploy ke EC2
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil IP runner
+        id: ip
+        run: echo "addr=$(curl -s https://checkip.amazonaws.com)" >> "$GITHUB_OUTPUT"
+
+      - name: Konfigurasi kredensial AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Buka port 22 untuk IP runner saja
         run: |
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          aws ec2 authorize-security-group-ingress \
+            --group-id "${{ secrets.EC2_SG_ID }}" \
+            --protocol tcp --port 22 \
+            --cidr "${{ steps.ip.outputs.addr }}/32"
+
+      - name: Siapkan kunci SSH
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          printf '%s\n' "${{ secrets.EC2_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
 
       - name: Deploy
+        env:
+          HOST: ${{ secrets.EC2_HOST }}
+          SSH_USER: ${{ secrets.EC2_USER }}
         run: |
           ssh -i ~/.ssh/deploy_key \
-              -o UserKnownHostsFile=~/.ssh/known_hosts \
-              -o StrictHostKeyChecking=yes \
-              "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" 'bash -s' <<'REMOTE'
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=20 \
+            "$SSH_USER@$HOST" bash -s -- "$HOST" <<'REMOTE'
           set -euo pipefail
-          cd "$HOME/aimeos-cloud-deploy"
+          APP_HOST="$1"
+          cd ~/aimeos-cloud-deploy
           PREV=$(git rev-parse HEAD)
-          echo "commit sebelumnya : $PREV"
-          git fetch --prune origin main
-          git merge --ff-only origin/main
-          echo "commit sekarang    : $(git rev-parse HEAD)"
-          docker compose up -d --build --remove-orphans
-          docker compose ps
-          echo "$PREV" > /tmp/aimeos-prev-commit
-          REMOTE
+          echo "Commit sebelum deploy: $PREV"
 
-      - name: Healthcheck
-        run: |
-          ssh -i ~/.ssh/deploy_key \
-              -o UserKnownHostsFile=~/.ssh/known_hosts \
-              -o StrictHostKeyChecking=yes \
-              "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" 'bash -s' <<'REMOTE'
-          set -uo pipefail
-          for i in $(seq 1 20); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: 54.206.6.69" http://127.0.0.1/ || true)
-            echo "percobaan $i/20 -> HTTP $code"
-            if [ "$code" = "200" ]; then
-              echo "sehat"
-              exit 0
-            fi
+          compose_up() {
+            docker compose up -d --build --scale app=2
             sleep 5
-          done
-          echo "gagal: endpoint tidak pernah 200"
-          exit 1
+            # nginx menyimpan IP container app lama, reload agar resolve ulang
+            docker compose exec -T web nginx -s reload
+          }
+
+          healthcheck() {
+            for i in $(seq 1 20); do
+              code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: ${APP_HOST}" http://127.0.0.1/ || true)
+              echo "Percobaan $i: HTTP $code"
+              [ "$code" = "200" ] && return 0
+              sleep 5
+            done
+            return 1
+          }
+
+          git fetch origin main
+          git merge --ff-only origin/main
+
+          if compose_up && docker compose exec -T app php artisan migrate --force && healthcheck; then
+            echo "Deploy sukses: $(git rev-parse --short HEAD)"
+            docker image prune -f > /dev/null
+          else
+            echo "Deploy gagal, rollback ke $PREV"
+            git reset --hard "$PREV"
+            compose_up || true
+            exit 1
+          fi
           REMOTE
 
-      - name: Rollback
-        if: failure()
+      - name: Tutup port 22 untuk IP runner
+        if: always()
         run: |
-          ssh -i ~/.ssh/deploy_key \
-              -o UserKnownHostsFile=~/.ssh/known_hosts \
-              -o StrictHostKeyChecking=yes \
-              "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" 'bash -s' <<'REMOTE'
-          set -uo pipefail
-          cd "$HOME/aimeos-cloud-deploy"
-          PREV=$(cat /tmp/aimeos-prev-commit 2>/dev/null || echo "")
-          if [ -z "$PREV" ]; then
-            echo "tidak ada commit sebelumnya, rollback dilewati"
-            exit 0
-          fi
-          echo "rollback ke $PREV"
-          git reset --hard "$PREV"
-          docker compose up -d --build --remove-orphans
-          REMOTE
+          aws ec2 revoke-security-group-ingress \
+            --group-id "${{ secrets.EC2_SG_ID }}" \
+            --protocol tcp --port 22 \
+            --cidr "${{ steps.ip.outputs.addr }}/32" || true
+          rm -f ~/.ssh/deploy_key
